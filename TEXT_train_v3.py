@@ -38,6 +38,7 @@ VARIANTS = {
     "v34": ("residual", "mse", 0.0),
     "v35": ("residual", "mse", 0.15),
     "v36": ("residual", "mse_mae", 0.0),
+    "v37": ("reverse", "mse_mae", 0.0),
 }
 INPUT_KEYS = ("text", "audio", "visual", "audio_clue", "visual_clue")
 
