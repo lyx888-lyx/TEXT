@@ -304,15 +304,26 @@ def install():
 def valid_stress(args):
     """Fixed best Valid checkpoint, clean/blank/5 cross-video swap diagnostics."""
     out=Path(args.out)
-    ck=torch.load(out/"best_mae.pth",map_location="cpu")
-    model=TEXTV5(args,VARIANTS[args.variant][0])
+    source=Path(args.baseline_run) if args.baseline_run else out
+    ck=torch.load(source/"best_mae.pth",map_location="cpu")
+    if args.baseline_run:
+        cfg=ck["config"]
+        require(cfg["variant"]=="v34a" and cfg["seed"]==args.seed and cfg["dataset"]=="mosi", "Expected matching V3.4a checkpoint")
+        from TEXT_valid_audit import sha256
+        require(cfg["data_sha256"]==sha256(args.data) and cfg["bert_config_sha256"]==sha256(Path(args.bert_path)/"config.json"),"Baseline fingerprint mismatch")
+        require(cfg["batch_size"]==args.batch_size and cfg["depth"]==args.depth and cfg["top_k"]==args.top_k and cfg["num_experts"]==args.num_experts and cfg["capacity_factor"]==args.capacity_factor and cfg["text_bert"]==args.text_bert,"Baseline configuration mismatch")
+        report=json.loads((source/"report.json").read_text())
+        require(report["status"]=="complete" and report["config"]==cfg and ck["epoch"]==report["best_mae"]["epoch"],"Baseline selection mismatch")
+        model=ORIGINAL_MODEL(args,"reverse")
+    else:
+        model=TEXTV5(args,VARIANTS[args.variant][0])
     model.load_state_dict(ck["state_dict"],strict=True)
     model.to(args.device_obj).eval().requires_grad_(False)
     del ck
     t,y,ids,groups=load_split(args,"valid")
     metric=MetricsTop().getMetics("mosi")
     m,p,_=v3.evaluate(model,t,y,args,metric)
-    with np.load(out/"best_mae_valid.npz",allow_pickle=False) as z:
+    with np.load(source/"best_mae_valid.npz",allow_pickle=False) as z:
         require(np.array_equal(ids,z["ids"]) and np.array_equal(y.numpy(),z["labels"]),"Valid ID mismatch")
         require(np.max(np.abs(p-z["pred"]))<=.002,"Best Valid replay mismatch")
     arrays=dict(clean=p,labels=y.numpy(),ids=ids,groups=groups)
@@ -399,11 +410,12 @@ def main():
     p.add_argument("--epochs",type=int,default=200)
     p.add_argument("--batch-size",type=int,default=64)
     p.add_argument("--stress",action="store_true")
+    p.add_argument("--baseline-run",help="Run only Valid stress diagnostic for a completed V3.4a run")
     args=p.parse_args()
     if args.self_test:
         self_test()
         return
-    if not all((args.variant,args.data,args.bert_path,args.out)) or args.epochs<1 or args.batch_size<1:
+    if not all((args.variant or args.baseline_run,args.data,args.bert_path,args.out)) or args.epochs<1 or args.batch_size<1:
         p.error("Training requires --variant --data --bert-path --out and positive epochs/batch-size")
     args.dataset="mosi"
     args.depth=3
@@ -415,6 +427,11 @@ def main():
     args.device_obj=torch.device("cpu" if args.device<0 else f"cuda:{args.device}")
     args.v5_protocol="v51 clue mask; v52 conservative frame/text mask; v53 clean+0.2 corrupt MSE+0.1 ranking; v54 smooth eps=0.1"
     install()
+    if args.baseline_run:
+        args.variant="v34a"
+        Path(args.out).mkdir(parents=True,exist_ok=False)
+        valid_stress(args)
+        return
     v3.run(args)
     v3.atomic_json(Path(args.out)/"frame_mask_audit.json",MASK_AUDIT)
     if args.stress:
