@@ -114,7 +114,7 @@ def prepare(args):
             ("locked_manifest.json","test_report.json","test_predictions.npz")},
         limitations=["Previously inspected MOSI Test; exploratory, not an independent final holdout.",
             "Two training seeds in aggregate; same Test videos; video bootstrap conditional on fixed models, not seed uncertainty.",
-            "Both seed1111 replication jobs fixed before training, not selected by new Valid or Test.",,
+            "Both seed1111 replication jobs fixed before training, not selected by new Valid or Test.",
             "No Test-based checkpoint/threshold/mixture tuning.",
             "Subgroups and intervals are exploratory; no multiplicity correction.",
             "Paper comparison descriptive; protocols may differ."]))
