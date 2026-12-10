@@ -50,7 +50,7 @@ def replication_gate(rows):
         n_classification=int(cls),n_either=int(either),
         pass_primary=bool(positive and either>=2),
         all_regression=bool(reg==3),all_classification=bool(cls==3),
-        pass_strict_same_channel=bool(reg==3 or cls==3))
+        pass_strict_same_channel=bool(positive and (reg==3 or cls==3)))
 
 
 def self_test():
@@ -64,6 +64,9 @@ def self_test():
     require(not replication_gate(a)["pass_primary"],"Negative seed guard")
     a=[row(s,.006,True,False) for s in SEEDS]
     require(replication_gate(a)["pass_strict_same_channel"],"Strict channel rule")
+    a=[row(18,.002,False,True),row(1111,.002,False,True),row(1112,-.001,False,True)]
+    require(replication_gate(a)["all_classification"] and not replication_gate(a)["pass_strict_same_channel"],
+            "Strict rule must also require positive MAE gains")
     a=[row(s,.001,False,False) for s in SEEDS]
     require(not replication_gate(a)["pass_primary"],"Minimum channel count guard")
     print("V12_EXT_SELF_TEST_PASS",flush=True)
@@ -311,7 +314,7 @@ def merge(args):
         rules=dict(regression="MAE_exact gain >= .005; Non0 Acc2 and Corr gain >= -.01",
             classification="MAE_exact gain >= -.003; Non0 Acc2 gain >= 0; mean Acc5/Acc7 gain >= .01",
             primary="V123 vs V34a: MAE gain > 0 at all three seeds and at least two seeds pass either original channel",
-            strict="All three seeds pass regression or all three pass classification",
+            strict="All three MAE gains positive and all three pass regression or all three pass classification; report channel counts separately",
             mechanism="V123 vs V122 on seeds 18 and 1111; matched .25 AV coefficient",
             release="No automatic Test release; report all outcomes, not just passing seeds"),
         limitations=["Same previously inspected Valid for selection and screening.",
