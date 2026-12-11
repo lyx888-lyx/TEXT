@@ -10,6 +10,7 @@ import csv
 import gc
 import hashlib
 import subprocess
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -76,6 +77,7 @@ def split_plan(groups):
     return plans
 
 def old_manifest(path,ids=None,g=None):
+    path=Path(path)
     require(sha256(path)==OLD_MANIFEST_SHA,"V13 manifest fingerprint mismatch")
     l=read(path)
     require(l["protocol"]==old.PROTOCOL and l["data_sha256"]==DATA_SHA and
@@ -136,6 +138,8 @@ def prepare(args):
             "C/D outer groups have not served as A/B outer but were previously used in training/other diagnostics.",
             "Fit MAE at selected checkpoint is in-sample; gap is descriptive, not proof of catastrophic forgetting.",
             "BERT config hash does not fingerprint all pretrained tensors."]))
+    # Re-read persisted JSON before any expensive GPU work starts.
+    verify_plan(get_lock(out),ids,g)
     print("V14_PREPARE_COMPLETE", {f:x["counts"] for f,x in folds.items()},flush=True)
 
 def get_lock(out):
@@ -228,6 +232,17 @@ def self_test():
         o.zero_grad(set_to_none=True); m(x).square().mean().backward(); o.step()
     require(all(torch.allclose(x,y,rtol=1e-6,atol=1e-8) for x,y in zip(a.parameters(),b.parameters())),
         "Equal-LR optimizer grouping parity failed")
+    # Exercise the JSON string-path round trip that prepare -> train uses.
+    global OLD_MANIFEST_SHA
+    original_digest=OLD_MANIFEST_SHA
+    with tempfile.TemporaryDirectory() as tmp:
+        path=Path(tmp)/"prior.json"
+        atomic(path,dict(protocol=old.PROTOCOL,data_sha256=DATA_SHA,bert_config_sha256=BERT_SHA))
+        OLD_MANIFEST_SHA=sha256(path)
+        try:
+            require(old_manifest(path)==old_manifest(str(path)),"Prior string-path parity failed")
+        finally:
+            OLD_MANIFEST_SHA=original_digest
     print("V14_SELF_TEST_PASS",flush=True)
 
 def train(args):
