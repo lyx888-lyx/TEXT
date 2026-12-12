@@ -182,6 +182,10 @@ def prepare(args):
             "BERT config hash does not fingerprint all pretrained tensors."]))
     # Re-read persisted JSON before any expensive GPU work starts.
     verify_plan(get_lock(out),ids,g)
+    for f,plan in plans.items():
+        fit_groups=g[partition(ids,g,plan)["fit"]]
+        _,stats=weights_for(fit_groups,"v15")
+        print("V15_WEIGHT_PREFLIGHT",f,{k:v for k,v in stats.items() if k!="groups"},flush=True)
     print("V15_PREPARE_COMPLETE", {f:x["counts"] for f,x in folds.items()},flush=True)
 
 def get_lock(out):
@@ -375,6 +379,15 @@ def verify_training(out,l,job):
         require(np.isclose(float(a["bert_lr"]),float(a["other_lr"])*LR[v]/HEAD_LR,
             rtol=1e-8,atol=1e-12) and float(a["bert_lr"])>=0 and float(a["other_lr"])>=0,
             "History LR ratio mismatch")
+    if fold in ("C","D"):
+        d0=Path(l["prior"])/"jobs"/f"{fold}_v34a"
+        with (d0/"history.csv").open(newline="") as f:
+            base_hist=list(csv.DictReader(f))
+        require(len(base_hist)==len(hist) and all(
+            int(a["epoch"])==int(b["epoch"]) and
+            all(np.isclose(float(a[k]),float(b[k]),rtol=1e-8,atol=1e-12)
+                for k in ("bert_lr","other_lr"))
+            for a,b in zip(hist,base_hist)),"Historical LR schedule mismatch")
     best=min(hist,key=lambda a:(float(a["MAE_exact"]),int(a["epoch"])))
     require(int(best["epoch"])==r["best"]["epoch"],"Selection epoch mismatch")
     audit.metric_match(best,r["best"],1e-8)
@@ -542,9 +555,13 @@ def merge(args):
                 "Fit metric mismatch")
             fit_rows.append(dict(fold=fold,variant=v,fit_MAE=fm["MAE_exact"],outer_MAE=m[v]["MAE_exact"],gap=r["fit_outer_gap"],fit_Corr=fm["Corr"]))
             saved[j]=dict(source="V14 archived" if historical else "V15 new",outer=r,training=trr)
-            if not historical:
-                for name,stats in read(d/"weight_stats.json")["groups"].items():
-                    weight_rows.append(dict(fold=fold,variant=v,group=name,**stats))
+            if historical:
+                with np.load(d/"fit_predictions.npz",allow_pickle=False) as fz:
+                    _,ws=weights_for(fz["groups"],"v34a")
+            else:
+                ws=read(d/"weight_stats.json")
+            for name,stats in ws["groups"].items():
+                weight_rows.append(dict(fold=fold,variant=v,group=name,**stats))
         a,b=z["v34a"],z["v15"]
         require(all(np.array_equal(a[n],b[n]) for n in ("labels","ids","groups")),"Paired samples differ")
         y,g=a["labels"],a["groups"]
@@ -577,7 +594,8 @@ def merge(args):
                     candidate_bias=float((b["pred"][mask]-y[mask]).mean()),
                     baseline_abs=float(np.abs(a["pred"][mask]).mean()),candidate_abs=float(np.abs(b["pred"][mask]).mean()),
                     label_abs=float(np.abs(y[mask]).mean())))
-    require(not set(pool_g[0])&set(pool_g[1]),"Outer groups overlap")
+    require(all(not set(a)&set(b) for i,a in enumerate(pool_g) for b in pool_g[i+1:])
+        and sum(len(np.unique(a)) for a in pool_g)==32,"Outer groups overlap or missing")
     delta=np.concatenate(pool); groups=np.concatenate(pool_g)
     pooled=dict(n=len(delta),n_groups=len(np.unique(groups)),sample_weighted_gain=float(delta.mean()),
         equal_fold_gain=float(np.mean([x["mae_gain"] for x in contrasts])),
