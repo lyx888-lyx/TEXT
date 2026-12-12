@@ -345,7 +345,10 @@ def compare_pair(out,a,b):
             res["selection_prediction_mean_abs"]=float(diff.mean())
         finally:za.close();zb.close()
     if ta and tb:
-        res["batch_prediction_max_abs"]=max(float(np.max(np.abs(np.array(u["pred"])-np.array(v["pred"]))))) for u,v in zip(ta,tb))
+        res["batch_prediction_max_abs"] = max(
+            float(np.max(np.abs(np.array(u["pred"]) - np.array(v["pred"]))))
+            for u, v in zip(ta, tb)
+        )
     res["trace_equal_complete"]=bool(ra["status"]==rb["status"]=="complete" and res["initial_equal"] and res["initial_rng_equal"] and
         len(ta)==len(tb)==EPOCHS*14 and len(ea)==len(eb)==EPOCHS and
         all(v is None for v in res["first_difference"].values()) and
