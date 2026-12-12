@@ -50,15 +50,23 @@ def array_hash(a):
     h.update(str(a.dtype).encode()); h.update(str(a.shape).encode()); h.update(a.tobytes())
     return h.hexdigest()
 
+def ids_hash(ids):
+    return digest_bytes(json.dumps([str(i) for i in ids],ensure_ascii=False,separators=(",",":")).encode())
+
 def tensor_hash(t):
     return array_hash(t.detach().cpu().numpy())
 
-def full_state(model):
+def full_state(model,gradient=False):
     h=hashlib.sha256()
     groups={}
-    for n,p in model.state_dict().items():
+    items=((n,p.grad) for n,p in model.named_parameters()) if gradient else model.state_dict().items()
+    for n,p in items:
         g="bert" if n.startswith("bertmodel.") else "other"
         gh=groups.setdefault(g,hashlib.sha256())
+        if p is None:
+            meta=(n+"|None|").encode()
+            h.update(meta); gh.update(meta)
+            continue
         a=p.detach().cpu().contiguous()
         meta=(n+"|"+str(a.dtype)+"|"+str(tuple(a.shape))+"|").encode()
         raw=a.view(torch.uint8).numpy().tobytes() if a.ndim else a.reshape(1).view(torch.uint8).numpy().tobytes()
@@ -136,7 +144,7 @@ def prepare(args):
         limitations=["No original Valid/Test or internal Outer evaluation.",
         "Ordinary and strict repeats use different GPUs unless run sequentially on the same GPU.",
         "Strict mode changes deterministic algorithm selection and sets CUBLAS workspace; it is a diagnostic bundle.",
-        "Trace hooks/synchronization can change execution timing; sampled hashes do not prove all gradients/parameters equal.",
+        "Trace hooks/synchronization can change execution timing; sampled hashes after batch one do not prove all gradients/parameters equal.",
         "Capacity mask reconstructed from router output using a separate sort; not an actual internal dispatch hook.",
         "No causal identification of an individual CUDA operator from this screen."]))
     get_lock(out)
@@ -202,6 +210,7 @@ def self_test():
     require(h==full_state(a) and q==sampled_state(a),"Hash repeat mismatch")
     a(torch.ones(2,4)).square().mean().backward()
     require(sampled_state(a,True)["other"]["values"]>0,"Gradient sampling failed")
+    require(full_state(a,gradient=True)==full_state(a,gradient=True),"Full gradient hash repeat failed")
     with torch.no_grad():a.weight[0,0]+=1
     require(h!=full_state(a) and q!=sampled_state(a),"Hash sensitivity failed")
     z=dispatch_snapshot(torch.tensor([[0,1,2],[0,1,2],[0,1,2]]),2)
@@ -211,7 +220,7 @@ def self_test():
 def run(args):
     out=Path(args.out); l=get_lock(out); j=args.job; d=out/"jobs"/j
     d.mkdir(exist_ok=False)
-    strict=j.startswith("strict_"); stage="environment"; e=0; step=0; row={}
+    strict=j.startswith("strict_"); stage="environment"; e=0; step=0; row={}; tracer=None
     try:
         require(fingerprint_bert(l["bert_path"])==l["bert_hashes"],"BERT file changed")
         torch.use_deterministic_algorithms(strict,warn_only=False)
@@ -248,7 +257,7 @@ def run(args):
                 indices=order[start:start+ma.batch_size]
                 b,target=tr.make_batch(fit,fy,indices,ma.device_obj)
                 opt.zero_grad(set_to_none=True)
-                row=dict(epoch=e,batch=step,n=len(indices),ids_sha256=array_hash(fi[indices]),
+                row=dict(epoch=e,batch=step,n=len(indices),ids_sha256=ids_hash(fi[indices]),
                     rng_before=rng_state(ma.device_obj))
                 stage="forward"
                 tracer.start()
@@ -261,9 +270,11 @@ def run(args):
                 stage="backward"
                 loss.backward()
                 row["grad"]=sampled_state(model,True)
+                if e==1 and step==1:row["first_full_grad"]=full_state(model,gradient=True)
                 stage="optimizer"
                 opt.step()
                 row["param"]=sampled_state(model)
+                if e==1 and step==1:row["first_full_param"]=full_state(model)
                 row["rng_after_step"]=rng_state(ma.device_obj)
                 append(d/"batch_trace.jsonl",row)
                 total+=float(loss.detach())*len(indices)
@@ -282,7 +293,9 @@ def run(args):
             ("determin" in message.lower() or "cublas_workspace_config" in message.lower()))
         status="blocked_deterministic_operator" if deterministic_error else "failed"
         err=dict(type=type(ex).__name__,message=message,traceback=traceback.format_exc(),stage=stage,epoch=e,batch=step)
-        if row:atomic(d/"partial_batch.json",row)
+        if row:
+            if stage=="forward" and tracer is not None:row["partial_routes"]=tracer.stop()
+            atomic(d/"partial_batch.json",row)
         atomic(d/"error.json",err)
         print("V162_ERROR",j,status,stage,e,step,message,flush=True)
     files={p.name:sha256(p) for p in sorted(d.iterdir()) if p.is_file()}
@@ -311,7 +324,7 @@ def compare_pair(out,a,b):
     require(all((u["epoch"],u["batch"],u["ids_sha256"])==(v["epoch"],v["batch"],v["ids_sha256"]) for u,v in zip(ta,tb)),"Batch order changed")
     res.update(initial_equal=ia["full_state"]==ib["full_state"],initial_rng_equal=ia["rng"]==ib["rng"],
         common_batches=min(len(ta),len(tb)),common_epochs=min(len(ea),len(eb)),
-        first_difference={k:first_diff(ta,tb,k) for k in ("rng_before","pred_sha256","loss","routes","grad","param","rng_after_step")},
+        first_difference={k:first_diff(ta,tb,k) for k in ("rng_before","pred_sha256","loss","routes","grad","first_full_grad","param","first_full_param","rng_after_step")},
         first_epoch_state_difference=first_diff(ea,eb,"full_state"),
         first_epoch_prediction_difference=first_diff(ea,eb,"selection_sha256"))
     # Separate the actual route choices from probabilities, reconstructed capacity and layer output.
@@ -319,9 +332,18 @@ def compare_pair(out,a,b):
         res["first_difference"]["route_"+field]=None
         for u,v in zip(ta,tb):
             if {k:r[field] for k,r in u["routes"].items()}!={k:r[field] for k,r in v["routes"].items()}:
-                res["first_difference"]["route_"+field]=dict(epoch=u["epoch"],batch=u["batch"]);break
+                res["first_difference"]["route_"+field]=dict(epoch=u["epoch"],batch=u["batch"],
+                    differing_layers=[k for k in u["routes"] if u["routes"][k][field]!=v["routes"].get(k,{}).get(field)]);break
     if ea and eb:
         res["selection_mae_max_abs"]=max(abs(u["metrics"]["MAE_exact"]-v["metrics"]["MAE_exact"]) for u,v in zip(ea,eb))
+        za=np.load(x/"selection_epochs.npz",allow_pickle=False); zb=np.load(y/"selection_epochs.npz",allow_pickle=False)
+        try:
+            require(all(np.array_equal(za[k],zb[k]) for k in ("ids","groups","labels")),"Selection samples changed")
+            n=min(len(za["pred"]),len(zb["pred"]))
+            diff=np.abs(za["pred"][:n].astype(float)-zb["pred"][:n].astype(float))
+            res["selection_prediction_max_abs"]=float(diff.max())
+            res["selection_prediction_mean_abs"]=float(diff.mean())
+        finally:za.close();zb.close()
     if ta and tb:
         res["batch_prediction_max_abs"]=max(float(np.max(np.abs(np.array(u["pred"])-np.array(v["pred"]))))) for u,v in zip(ta,tb))
     res["trace_equal_complete"]=bool(ra["status"]==rb["status"]=="complete" and res["initial_equal"] and res["initial_rng_equal"] and
@@ -339,6 +361,15 @@ def merge(args):
         if r["status"]=="complete":
             ta=lines(d/"batch_trace.jsonl"); ea=lines(d/"epoch_trace.jsonl")
             require(len(ta)==140 and len(ea)==10,"Incomplete trace "+j)
+            ids=np.asarray(l["fold"]["ids"]["fit"])
+            # Recompute exact data order and warmup LR for all ten epochs.
+            for e in range(1,11):
+                order=np.random.default_rng(SEED+100000+e).permutation(len(ids))
+                for b,start in enumerate(range(0,len(order),v15.BATCH),1):
+                    row=ta[(e-1)*14+b-1]; ix=order[start:start+v15.BATCH]
+                    require(row["ids_sha256"]==ids_hash(ids[ix]) and row["n"]==len(ix),"Batch IDs mismatch "+j)
+                require(all(np.isclose(ea[e-1][k],(e-1)/20*1e-4,rtol=1e-8,atol=1e-12) for k in ("bert_lr","other_lr")),"Warmup LR mismatch")
+            require("first_full_grad" in ta[0] and "first_full_param" in ta[0],"First batch full trace missing")
             require([(x["epoch"],x["batch"]) for x in ta]==[(e,b) for e in range(1,11) for b in range(1,15)],"Batch coordinates mismatch")
             with np.load(d/"selection_epochs.npz",allow_pickle=False) as z:
                 require(z["pred"].shape==(10,173) and z["ids"].tolist()==l["fold"]["ids"]["selection"],"Selection arrays mismatch")
