@@ -37,7 +37,7 @@ PINS = {"locked_manifest.json":"f35afccf78d8fbd6c88bcf1612432a6b9f696468ef479c46
 LIMITS = ["Original MOSI Test has been inspected in earlier research; not a pristine blind holdout.",
           "Paper numbers are reported rounded results, not same-protocol replicated estimates.",
           "Original TEXT is not retrained here; V3.4a is the same-protocol paired control.",
-          "Has0 is supplementary, earliest tie; not a claim to reproduce every detail of paper training.",
+          "Has0 is supplementary, latest tie as original TEXT_train.py uses >=; other training details are not exact paper replication.",
           "No Test-based checkpoint, seed or rule choice; no MOSEI.",
           "Fixed three-seed video bootstrap does not capture seed-population uncertainty.",
           "Trusted pickle deserialization reads the container; only Train/Valid split objects accessed before release."]
@@ -74,7 +74,7 @@ def load_train_valid(ma):
 
 def get_lock(out):
     l=read(Path(out)/"locked_manifest.json")
-    require(l["protocol"]==PROTOCOL and l["git_commit"]==v15.head() and l["jobs"]==JOBS and tuple(l["rules"])==RULES and l["epochs"]==EPOCHS and l["batch_size"]==v15.BATCH and l["prior_pins"]==PINS and l["paper"]==PAPER and l["selection"]=={"mae":"min exact Valid MAE; earliest tie","has0":"max Valid Has0 Acc2; earliest tie"},"Manifest mismatch")
+    require(l["protocol"]==PROTOCOL and l["git_commit"]==v15.head() and l["jobs"]==JOBS and tuple(l["rules"])==RULES and l["epochs"]==EPOCHS and l["batch_size"]==v15.BATCH and l["prior_pins"]==PINS and l["paper"]==PAPER and l["selection"]=={"mae":"min exact Valid MAE; earliest tie","has0":"max Valid Has0 Acc2; latest tie"},"Manifest mismatch")
     old=prior(l["prior"],l["ordinal_prior"])
     require(l["bert_hashes"]==old["bert_hashes"] and sha256(l["data"])==l["data_sha256"]==v15.DATA_SHA,"Input changed")
     return l
@@ -84,7 +84,7 @@ def prepare(a):
     require(sha256(a.data)==v15.DATA_SHA and det.fingerprint_bert(a.bert_path)==old["bert_hashes"],"Data/BERT changed")
     ma=v15.args_for(a.data,a.bert_path,-1); *_,info=load_train_valid(ma)
     out=Path(a.out); out.mkdir(parents=True,exist_ok=False); (out/"jobs").mkdir()
-    atomic(out/"locked_manifest.json",dict(protocol=PROTOCOL,git_commit=v15.head(),jobs=JOBS,rules=RULES,epochs=EPOCHS,batch_size=v15.BATCH,selection={"mae":"min exact Valid MAE; earliest tie","has0":"max Valid Has0 Acc2; earliest tie"},paper=PAPER,prior_pins=PINS,prior=str(Path(a.prior).resolve()),ordinal_prior=str(Path(a.em_prior).resolve()),data=str(Path(a.data).resolve()),data_sha256=v15.DATA_SHA,bert_path=str(Path(a.bert_path).resolve()),bert_hashes=old["bert_hashes"],splits=info,limitations=LIMITS))
+    atomic(out/"locked_manifest.json",dict(protocol=PROTOCOL,git_commit=v15.head(),jobs=JOBS,rules=RULES,epochs=EPOCHS,batch_size=v15.BATCH,selection={"mae":"min exact Valid MAE; earliest tie","has0":"max Valid Has0 Acc2; latest tie"},paper=PAPER,prior_pins=PINS,prior=str(Path(a.prior).resolve()),ordinal_prior=str(Path(a.em_prior).resolve()),data=str(Path(a.data).resolve()),data_sha256=v15.DATA_SHA,bert_path=str(Path(a.bert_path).resolve()),bert_hashes=old["bert_hashes"],splits=info,limitations=LIMITS))
     get_lock(out); print("V172_PREPARE_COMPLETE", {k:v["n"] for k,v in info.items()},flush=True)
 
 def setup(l,j,device,load=True):
@@ -130,7 +130,7 @@ def criteria(m):
     return {"mae":float(m["MAE_exact"]),"has0":-float(m["Has0_acc_2"])}
 
 def choices(h):
-    return {k:min(h,key=lambda r:(criteria(r["metrics"])[k],r["epoch"]))["epoch"] for k in RULES}
+    return {k:min(h,key=lambda r:(criteria(r["metrics"])[k],r["epoch"] if k=="mae" else -r["epoch"]))["epoch"] for k in RULES}
 
 def smoke(a):
     out=Path(a.out); l=get_lock(out); results={}
@@ -155,7 +155,7 @@ def train(a):
         if q is not None: probs.append(q.copy())
         det.append(d/"history.jsonl",dict(epoch=e,bert_lr=bl,other_lr=ol,train_loss=loss,rps_diagnostic=rps,metrics=m,valid_sha256=det.array_hash(p),prob_sha256=None if q is None else det.array_hash(q),full_state=det.full_state(model),rng=det.rng_state(ma.device_obj)))
         for k,c in criteria(m).items():
-            if k not in best or c<best[k]["criterion"]:
+            if k not in best or c<best[k]["criterion"] or (k=="has0" and c==best[k]["criterion"]):
                 best[k]=dict(epoch=e,criterion=c,metrics=m); tr.atomic_checkpoint(d/(k+".pth"),model,e,m,cfg)
         sch.step(); atomic(d/"progress.json",dict(completed_epochs=e,best=best))
         print("V172_EPOCH",j,e,m["MAE_exact"],m["Has0_acc_2"],{k:b["epoch"] for k,b in best.items()},flush=True)
@@ -175,7 +175,9 @@ def verify(out,l,j):
     env=read(d/"environment.json"); refenv=read(Path(l["prior"])/"jobs"/ref/"environment.json"); require(all(env[k]==refenv[k] for k in strict.ENV_KEYS),"Environment mismatch")
     h=det.lines(d/"history.jsonl"); z=dual.load_npz(d/"valid_epochs.npz")
     require([r["epoch"] for r in h]==list(range(1,EPOCHS+1)) and z["pred"].shape==(EPOCHS,229),"Incomplete training")
-    oldh=det.lines(Path(l["prior"])/"jobs"/ref/"epoch_trace.jsonl")
+    refdir=Path(l["prior"])/"jobs"/ref
+    require(sha256(refdir/"epoch_trace.jsonl")==read(refdir/"training_report.json")["files"]["epoch_trace.jsonl"],"Historical schedule fingerprint changed")
+    oldh=det.lines(refdir/"epoch_trace.jsonl")
     require(len(oldh)==EPOCHS,"Historical schedule incomplete")
     if JOBS[j]["model"]=="em": ordinal.check_prob(z["pred"],z["prob"])
     else: require("prob" not in z,"Unexpected scalar probability")
@@ -249,7 +251,7 @@ def paper_compare(metrics):
     # retain the original TEXT metric implementation's rounding.
     m=dict(metrics); m["MAE"]=m["MAE_exact"]
     gain=test.improvements(PAPER,m)
-    return dict(gains=gain,strictly_better=[k for k,v in gain.items() if v>0],tied=[k for k,v in gain.items() if v==0],worse=[k for k,v in gain.items() if v<0],all_eight_better=all(v>0 for v in gain.values()))
+    return dict(gains=gain,strictly_better=[k for k,v in gain.items() if v>1e-12],tied=[k for k,v in gain.items() if abs(v)<=1e-12],worse=[k for k,v in gain.items() if v< -1e-12],all_eight_better=all(v>1e-12 for v in gain.values()))
 
 def summarize(rows,arrays):
     stats={}; paired={}; ref=next(iter(arrays.values()))
@@ -299,7 +301,7 @@ def merge(a):
 def self_test():
     em.self_test()
     h=[dict(epoch=1,metrics={"MAE_exact":.6,"Has0_acc_2":.85}),dict(epoch=2,metrics={"MAE_exact":.6,"Has0_acc_2":.86}),dict(epoch=3,metrics={"MAE_exact":.7,"Has0_acc_2":.86})]
-    require(choices(h)=={"mae":1,"has0":2},"Selection tie rule failed")
+    require(choices(h)=={"mae":1,"has0":3},"Selection tie rule failed")
     m=dict(PAPER,MAE_exact=PAPER["MAE"]); require(len(paper_compare(m)["tied"])==8,"Paper metric comparison failed")
     print("V172_SELF_TEST_PASS",flush=True)
 
