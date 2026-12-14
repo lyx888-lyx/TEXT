@@ -7,6 +7,7 @@ os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG",":4096:8")
 import argparse, csv, gc
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 import numpy as np
 import torch
 import TEXT_train_v18 as old
@@ -290,7 +291,8 @@ def summarize(arrays,obs):
         for k in names:
             ms=[]; ds=[]
             for s in SEEDS:
-                z=arrays[prefix+str(s)]; ms.append({metric:float(np.mean([m[metric] for m in [v15.both_metrics(p,y) for p in z[k]]])) for metric in v15.both_metrics(z[k][0],y)})
+                z=arrays[prefix+str(s)]; mm=[v15.both_metrics(p,y) for p in z[k]]
+                ms.append({metric:float(np.mean([m[metric] for m in mm])) for metric in mm[0]})
                 ds.append(errs(z,k)-errs(z,"clean"))
                 rows.append(dict(model=prefix,seed=s,condition=k,repeats=len(z[k]),**ms[-1]))
             summary[prefix][k]={m:float(np.mean([a[m] for a in ms])) for m in ms[0]}
@@ -316,7 +318,7 @@ def summarize(arrays,obs):
 
 def merge(a):
     out=Path(a.out); l=manifest(out); require(not (out/"report.json").exists(),"Already merged")
-    arr={}; obs={}; ref=None; plan=None; masks=None
+    arr={}; obs={}; ref=None; plan=None; masks=None; sham_plan=None
     for j in JOBS:
         d=out/"jobs"/j; r=read(d/"report.json")
         require(r["status"]=="complete" and r["job"]==j and r["manifest_sha256"]==sha256(out/"manifest.json") and r["checkpoint"]==l["jobs"][j] and r["clean_replay_max_abs"]==0. and r["state_unchanged"] is True and r["counts"]==planned_counts(JOBS[j]["model"]),"Job binding mismatch")
@@ -333,10 +335,21 @@ def merge(a):
         if JOBS[j]["model"]=="reverse": expected|={"audio_clue_cross","visual_clue_cross"}
         require(set(aobs)==expected,"Unexpected attention arrays")
         current={k:v for k,v in aobs.items() if k.endswith("_valid")}
-        for k,v in aobs.items(): require(v.shape==(229,50) if k.endswith("_valid") else v.shape==(229,2),"Attention shape mismatch")
+        for k,v in aobs.items():
+            if k.endswith("_valid"): require(v.shape==(229,50) and v.dtype==np.bool_,"Mask shape/type mismatch")
+            else: require(v.shape==(229,2) and np.isfinite(v).all() and np.all((v>=-1e-6)&(v<=1+1e-6)),"Attention shape/range mismatch")
         if masks is None: masks=current
         else: require(all(np.array_equal(v,masks[k]) for k,v in current.items()),"Clue masks differ")
         plans=dual.load_npz(d/"interventions.npz"); common={k:v for k,v in plans.items() if not k.startswith("sham_")}
+        shams={k:v for k,v in plans.items() if k.startswith("sham_")}
+        if JOBS[j]["model"]=="reverse":
+            require(set(shams)=={"sham_"+k+"_"+str(r) for k in ("audio_clue","visual_clue") for r in range(REPEATS)},"Sham plans incomplete")
+            for k in ("audio_clue","visual_clue"):
+                for r in range(REPEATS):
+                    v=shams["sham_"+k+"_"+str(r)]; require(v.shape==(229,50) and v.dtype==np.bool_ and np.array_equal(v.sum(1),current[k+"_valid"].sum(1)),"Sham count mismatch")
+            if sham_plan is None: sham_plan=shams
+            else: require(all(np.array_equal(v,sham_plan[k]) for k,v in shams.items()),"Sham plans differ across seeds")
+        else: require(not shams,"Unexpected original sham plans")
         if plan is None: plan=common
         else: require(set(plan)==set(common) and all(np.array_equal(v,plan[k]) for k,v in common.items()),"Interventions differ between models/seeds")
         for r in range(REPEATS):
@@ -357,6 +370,22 @@ def self_test():
     valid=np.array([[1,1,0,0],[1,1,1,1]],dtype=bool); special=np.array([[1,0,0,0],[1,0,0,1]],dtype=bool)
     m=sham_mask(valid,special,rng); require(np.all(m[special]) and np.all(m.sum(1)==valid.sum(1)),"Sham test")
     require(augmented_mask(valid).shape==(2,5) and augmented_mask(valid)[:,0].all(),"Extra token mask test")
+    # Exercise the actual pre/post-hook implementation on CPU before GPU use.
+    def holder(cross=False):
+        sm=torch.nn.Softmax(dim=-1)
+        layers=[(SimpleNamespace(fn=SimpleNamespace(attend=sm)),None)]
+        enc=SimpleNamespace(layers=layers)
+        return SimpleNamespace(**{"CrossTransformerEncoder" if cross else "encoder":enc}),sm
+    ac,sa=holder(); vc,sv=holder(); ca,xa=holder(True); cv,xv=holder(True)
+    dummy=SimpleNamespace(alignment="reverse",proj_a_clue=ac,proj_v_clue=vc,corss_fusion_audio=ca,corss_fusion_visual=cv)
+    keep=torch.as_tensor(augmented_mask(valid)); state={"mask":{"audio_clue":keep,"visual_clue":keep},"observed":{}}
+    logits=torch.randn(2,2,5,5,generator=torch.Generator().manual_seed(123))
+    before=xa(logits)
+    with intervention(dummy,state,"both_mask",observe=True):
+        for module in (sa,sv,xa,xv):
+            result=module(logits); blocked=(~keep[:,None,None,:]).expand_as(result)
+            require(torch.all(result[blocked]==0).item() and torch.allclose(result.sum(-1),torch.ones_like(result.sum(-1))),"Mask hook failed")
+    require(torch.equal(xa(logits),before) and all(np.max(v[0])==0. for v in state["observed"].values()) and len(state["observed"])==4,"Hook observation/restoration failed")
     print("V19_SELF_TEST_PASS",flush=True)
 
 def main():
