@@ -24,6 +24,9 @@ V31A=ROOT/"audit_outputs/v31a_mosi_global_residual/report.json"
 V27_PIN="f45c3c2de0df27d5fa4b2fd4a591ae2c5b605bc0c5be5fba82002641fefe2459"
 V31A_PIN="e7148a6160ac7a203766e85ef5ef877a3b1ff3ced7e457620c2c5a7cfcbe6a17"
 HEAD="5a17ae9ed747d1444373bd5d9195d82bb3a0ad14"
+V27_HEAD="bc474a18ef1e1efd98adaaf68e0657567c3924be"
+V27_MANIFEST_PINS={"D":"fc899989ab578f9274b7bc5b72c5a11cc14b8f84ebf34bd14c10d84dfb9f85af",
+                   "E":"8aaaa159ed33f9f3bf922648db1dd43bb72582c37bed28824d38a82e0c40aff0"}
 REF="s18a"; SEED=18; FOLDS=("D","E"); MODES=("random","boundary")
 JOBS={f+"_"+m:dict(fold=f,mode=m,seed=SEED,ref=REF) for f in FOLDS for m in MODES}
 EPOCHS=old.EPOCHS
@@ -68,11 +71,27 @@ def context():
     require(old.CAP==.25 and old.LAMBDA==1. and old.SEEDS[REF]==SEED and v15.BATCH==64,"Protocol changed")
     return h
 
+def historical_manifest(root,f):
+    # Archived V27 commit is distinct from current V31B runtime HEAD.
+    l=read(root/"locked_manifest.json")
+    base=old.historical(l)
+    expected=base["fold"] if f=="D" else read(Path(l["v26_prior"])/"locked_manifest.json")["fold"]
+    checks=dict(protocol=l["protocol"]==old.PROTOCOL,
+        historical_commit=l["git_commit"]==V27_HEAD,
+        jobs=l["jobs"]==old.JOBS,rules=l["rules"]==list(old.RULES),
+        epochs=l["epochs"]==old.EPOCHS,spec=l["spec"]==old.SPEC,gate=l["gate"]==old.GATE,
+        v25_pins=l["v25_pins"]==old.v26.V25_PINS,v26_pins=l["v26_pins"]==old.V26_PINS,
+        bert_hashes=l["bert_hashes"]==base["bert_hashes"],fold=l["fold"]==expected,
+        manifest_pin=sha256(root/"locked_manifest.json")==V27_MANIFEST_PINS[f])
+    require(all(checks.values()),"Historical V27 manifest mismatch "+f+": "+str([k for k,x in checks.items() if not x]))
+    require(sha256(l["data"])==l["data_sha256"]==v15.DATA_SHA,"Data changed")
+    return l
+
 def reference(f):
     h=context(); old.configure(f); root=PRIOR/f; binding=h["bindings"][f]
     for name,key in (("locked_manifest.json","manifest"),("training_lock.json","lock"),("release.json","release")):
         require(sha256(root/name)==binding[key],"V27 fold artifact changed")
-    l=old.manifest(root); j="shared_pbr_"+REF; d=root/"jobs"/j
+    l=historical_manifest(root,f); j="shared_pbr_"+REF; d=root/"jobs"/j
     t=read(root/"training_lock.json"); rel=read(root/"release.json")
     require(sha256(d/"training_report.json")==t["reports"][j] and sha256(d/"replay.json")==rel["replays"][j]
         and sha256(d/"outer_report.json")==binding["outer_reports"][j],"V27 reference report changed")
@@ -94,7 +113,7 @@ def manifest_record():
             outer_report_sha256=sha256(d/"outer_report.json"),outer_predictions_sha256=sha256(d/"single_outer.npz"),
             fold=l["fold"],choice=r["best"]["single"])
     require(not set(refs["D"]["fold"]["groups"]["outer"])&set(refs["E"]["fold"]["groups"]["outer"]),"Outer overlap")
-    return dict(spec=SPEC,jobs=JOBS,head=HEAD,v27_pin=V27_PIN,v31a_pin=V31A_PIN,refs=refs,
+    return dict(spec=SPEC,jobs=JOBS,head=HEAD,v27_head=V27_HEAD,v27_manifest_pins=V27_MANIFEST_PINS,v27_pin=V27_PIN,v31a_pin=V31A_PIN,refs=refs,
         limitations=LIMITS,script_sha256=sha256(Path(__file__)))
 
 def get_lock():
@@ -412,12 +431,15 @@ def run(gpus):
 
 def main():
     os.chdir(ROOT); p=argparse.ArgumentParser(description=__doc__); sub=p.add_subparsers(dest="mode",required=True)
-    sub.add_parser("self-test")
+    sub.add_parser("self-test"); sub.add_parser("preflight")
     q=sub.add_parser("run"); q.add_argument("--gpus",default="1,2,3")
     for mode in ("smoke","train","replay","score"):
         q=sub.add_parser(mode); q.add_argument("--job",choices=JOBS,required=True); q.add_argument("--device",type=int,required=True)
     a=p.parse_args()
     if a.mode=="self-test": self_test()
+    elif a.mode=="preflight":
+        l=manifest_record()
+        print("V31B_PREFLIGHT_PASS", {f:dict(manifest_sha256=r["manifest_sha256"],counts=r["fold"]["counts"],choice=r["choice"]["epoch"]) for f,r in l["refs"].items()},flush=True)
     elif a.mode=="run": run([int(x) for x in a.gpus.split(",")])
     elif a.mode=="smoke": smoke(a.job,a.device)
     elif a.mode=="train": train(a.job,a.device)
