@@ -1,0 +1,31 @@
+# TEXT EACA V39 — capacity-consistent training
+
+## Purpose and fixed experiment
+V39 is a single training-mechanism experiment on the established v3.4a + Shared Query + PBR model, not another ordinal/objective, residual, donor, calibration, or audio probe experiment. Source `model/module_layer.py` computes capacity = max(1, int(B * K / E * factor)) and drops assignments beyond that cap for each expert, without renormalizing retained routing weights. `TEXT_train_v3.py` deterministic validation already sets capacity factor E+1 (=6). With B=64, K=3, E=5, factor 1 gives capacity 38 versus factor 6 gives capacity 230; each expert can be selected at most B times. Keep the noisy training router and the existing inference router; change only the training capacity from 1 to 6. This tests a train/inference capacity mismatch, not removal of all train/inference differences. No parameter or loss change.
+
+First audit each of 6 historical V27 Shared+PBR checkpoints on its own Fit partition in train mode with noisy routing, fixed batch order, no optimizer steps, exact historical Selection replay, and state hash preservation. Count assignment drops, dropped softmax mass, affected sample-layer pairs, fully dropped sample-layer pairs. If fewer than two of three seeds in either fold have at least 5% dropped assignments and positive dropped mass, stop without training. This is a fixed feasibility threshold, not a hyperparameter sweep. If passed, use identical initialization, optimizer, LR schedule, batch ordering, 200 epochs and PBR objective, all six D/E jobs. Smoke-test, train, lock choices by exact Selection MAE, strict replay, release Outer only after all six replay. Prior checkpoints are never changed or used for initialization.
+
+The post-training gate requires mean per-seed D/E-pooled Outer MAE improvement >=0.003 vs historical Shared+PBR, positive mean MAE gain in each fold, >=2/3 positive paired seeds, nonnegative Selection mean MAE gain, seven other mean metrics nondecreasing and Acc5 or Acc7 strictly improving. No formal Valid or Test evaluation in this experiment. D/E are disjoint in Outer but Fit overlaps; development repeatedly inspected. Passing permits full-Train confirmation, not automatic Test release. Failure ends this fixed route, not permission to sweep capacity factors.
+
+## Comparison contract
+For each of 18, 1111, 1112: D and E Selection and Outer comparison of (1) v3.4a base (2) v3.4a+Shared (3) v3.4a+PBR (4) Shared+PBR (5) V39. Outer D/E pooled per seed, then arithmetic mean of exactly three seed-level metric rows. Selection D/E mean of fold metric rows (Selection is not assumed disjoint). MAE gains are reference minus candidate; all others candidate minus reference. Keep native legacy F1 definitions for paper comparability. CSVs use fractions for accuracy/F1. Report all eight metrics, all six jobs, not selected best seed. No direct comparison between D/E development scores and prior formal Test scores.
+
+## Historical formal MOSI Test anchors (reporting only; NEVER a training or Selection gate)
+Source: historical uploaded archives, `TEXT_v118_mosi_test_multiseed.tar.gz` test_summary.csv (v34a seed18 V4 reused), `TEXT_v172_mosi_locked_test_results.tar.gz` summary.csv, and `TEXT_v281_mosi_shared_pbr_locked_test_results.tar.gz` summary.csv. V172 and V281 have identical locked v3.4a MAE-rule Test rows. Paper thresholds from research handoff (Table 1). The request mentions “seed118”; the identified best historical eight-metric row is **v34a seed=18 epoch60**, appearing in V118, V172 and V281. No actual seed=118 row in these archives. If a different checkpoint is meant, add it separately after verifying it, without changing the three fixed seeds or retuning.
+
+| Test model (MAE-rule checkpoint) | MAE exact ↓ | Corr ↑ | Acc7 ↑ | Acc5 ↑ | Has0 Acc2 ↑ | Has0 F1 ↑ | Non0 Acc2 ↑ | Non0 F1 ↑ |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| TEXT paper | 0.666000 | 0.82900 | 45.92% | 52.62% | 86.44% | 86.55% | 88.72% | 88.76% |
+| v3.4a seed18 epoch60 (V118/V172/V281; historical all 8 wins) | 0.654495 | 0.83870 | 46.94% | 53.50% | 87.46% | 87.50% | 89.18% | 89.17% |
+| Shared+PBR seed18 epoch113 | 0.655096 | 0.83280 | 48.25% | 55.69% | 85.57% | 85.66% | 87.35% | 87.39% |
+| v3.4a seed1111 epoch97 | 0.665846 | 0.83120 | 47.52% | 54.66% | 85.86% | 85.89% | 87.50% | 87.49% |
+| Shared+PBR seed1111 epoch97 | 0.663833 | 0.82790 | 46.21% | 53.21% | 85.71% | 85.79% | 87.96% | 87.98% |
+| v3.4a seed1112 epoch23 | 0.680820 | 0.82170 | 45.19% | 51.75% | 85.86% | 85.91% | 87.96% | 87.95% |
+| Shared+PBR seed1112 epoch108 | 0.666301 | 0.82840 | 45.48% | 52.19% | 87.17% | 87.24% | 89.33% | 89.35% |
+| v3.4a three-seed mean | 0.667054 | 0.83053 | 46.55% | 53.30% | 86.39% | 86.43% | 88.21% | 88.20% |
+| Shared+PBR three-seed mean | 0.661743 | 0.82970 | 46.65% | 53.70% | 86.15% | 86.23% | 88.21% | 88.24% |
+
+At final locked Test, report each new seed against its matching v3.4a and Shared+PBR seed, the paper, and additionally the historical strong v3.4a seed18 as a separately labeled single-seed aspirational benchmark. Then report all three arithmetic means vs paper and historical three-seed means. Do not claim paper-level 8/8 from a single seed, use no Test-based selection, and do not count equality as a strict win. No comparison of mixed split scores or alternately selected historical epochs.
+
+## Server
+Run on existing V28 runtime tracked HEAD `5a17ae9ed747d1444373bd5d9195d82bb3a0ad14`; fetch and extract the new script only, do not checkout/switch branches. Requires exact prior `TEXT_probe_v38a.py` and V27/V28/V33/V37/V381 historical outputs, checked by hashes. Launch with `PYTHONHASHSEED=18 CUBLAS_WORKSPACE_CONFIG=:4096:8` and no CUDA_VISIBLE_DEVICES override. `python -u TEXT_train_v39.py preflight` then `python -u TEXT_train_v39.py run --gpus 1,2,3`. New outputs only under `audit_outputs/v39_routing_capacity` and `audit_logs/v39`; refuses existing outputs. Keep all prior result files, branches, and checkpoints. Upload `TEXT_v39_routing_capacity_results.tar.gz` (weights intentionally excluded from tar, retained on server) or a failure archive if execution stops. Local static compilation and isolated NumPy synthetic tests passed; actual GPU smoke/replay required on target environment.
