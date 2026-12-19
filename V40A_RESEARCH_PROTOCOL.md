@@ -1,0 +1,30 @@
+# V40A: valid-token-aware explanation evidence audit
+
+## Why this experiment, and why V39 stops
+V39 completed all six 200-epoch runs with exact replay. Native noisy-route capacity audit identified 12.74% dropped expert assignments overall, but removing capacity truncation worsened pooled Outer three-seed MAE from 0.672752 to 0.681252, with just 2/8 metrics improving. Stop the capacity route; never overwrite those weights/results. V35 ordinal boundary, V36 expectation, V37 negative residual penalty, V38A/V381 audio probe, and V39 capacity changes did not pass their gates. A further fixed equal average of v3.4a and Shared+PBR scored 0.671916 on the same Outer data, with six non-MAE metrics worse than Shared+PBR; simple pooling of historical predictions is not the new candidate.
+
+The source model BERT receives the true input attention mask (the second of three BERT input rows, model/bert.py). Its output still has all 50 sequence positions. The subsequent explanation projection Transformer adds one learned summary token and self-attends across all 51 positions, and the EACA CrossTransformer attends to all source explanation positions. V30B explicitly pooled *all encoded positions*, not valid-token masking (its report documents this). V40A targets the explicit cross-attention source validity mask exclusively. It does NOT change the raw A/V query, Shared Query, loss, checkpoint, model dimensions, source projection self-attention, expert routing, or other modalities. It does not prove that pad states are noise: contextualized pad positions can contain useful information and source self-attention still mixes information.
+
+## Fixed comparisons
+All six historical V27 Shared+PBR MAE-rule single checkpoints: D/E × seeds 18, 1111, 1112. No Train optimizer steps, no original Valid/Test scoring. Strict exact Selection/Outer native prediction replay and frozen model state hash. The historical weight references are SHA-bound; V39 historical archive tables are SHA-bound and rechecked against native per-seed metrics.
+
+- native: unmodified softmax.
+- valid_token: key mask = [always-keep added summary] + actual BERT input attention mask; set excluded explanation logits to -inf immediately before original softmax.
+- random_token: same key count per sample and modality. Retain summary and input-valid CLS/SEP. Draw remaining positions uniformly without replacement from all other 50 positions, including padding. Fixed sample-ID/modality SHA256 seed, no labels, no fitting and no dependence on seed/fold/batch. Random control may coincide with real mask; audit frequency. No masked query positions are changed; both audio and visual source softmax use the fixed intervention.
+
+Read native attention probability on true padding and on random-excluded positions; verify mask-excluded mass is exactly zero, sum over keys is one, masks identical across seeds on matched samples, and all-valid samples replay unchanged. Save predictions, full boolean masks, mass per modality/mode/sample, IDs, labels, group IDs, hashes, metrics and subgroup MAE gains. Selection mode results lock across all six before one Outer diagnostic pass; no model/case selection based on those results. All metrics computed per seed, separately per fold, then D/E pooled Outer and three-seed arithmetic mean; Selection is fold-mean (folds are not assumed disjoint).
+
+Gate fixed before running: Selection mean valid-mask MAE better than/equal to native and strictly better than random; Outer mean MAE gain >=0.003 vs native, >=0.002 vs random, positive in both folds against both controls, >=2/3 positive seed-level paired native gains, all seven other mean metrics nondecreasing, at least one of Acc5/7 strictly improving; each fold at least one modality has >=5% native pad attention mass. Pass permits V40B design only; failure stops this frozen route, does not prove a retrained mask-aware model could never work. No tuning mask ratios, no automatic full-Train or Test.
+
+## Outputs
+- comparison_per_seed.csv: 126 rows (historical five models + two new masks x three seeds x both splits x fold D/E/combined); Shared+PBR is native.
+- comparison_mean.csv: 42 rows with per-fold/combined three-seed means.
+- metric_gain.csv: real mask vs each historical and random comparator; positive = improvement.
+- report.json: locked gates, audit, subgroup gains, historical bindings. Each job also contains Selection/Outer NPZ arrays and JSON reports.
+- TEXT_v40a_valid_token_evidence_results.tar.gz: compressed output plus logs and script, no model weights.
+- Existing directory collision or replay mismatch stops safely without rewriting artifacts.
+
+The separate formal Test benchmark remains V172/V281 v3.4a seed18 epoch60 (8/8 over original paper; exact MAE 0.654495), paired seed 1111/1112 and three-seed means as recorded in V39_RESEARCH_PROTOCOL.md. The phrase "seed118" was provisionally interpreted as the historical V118 report's v3.4a seed18; no actual seed118 row was identified in V118/V172/V281 archives. Do not compare D/E metrics numerically to formal Test or use past Test metrics to select V40.
+
+## Runtime and checks
+Keep tracked HEAD 5a17ae9ed747d1444373bd5d9195d82bb3a0ad14 in /code/TEXT-audit and the historical V38A script and outputs intact. Fetch the independent V40A script only. PYTHONHASHSEED=18, CUBLAS_WORKSPACE_CONFIG=:4096:8, unset CUDA_VISIBLE_DEVICES. Run preflight then run --gpus 1,2,3. No original Valid/Test. CPU syntax, 128 mask cases including empty/all-valid, permutation-invariance/softmax reference, and a simulated merge using actual V27/V39 historical predictions with deliberately identical candidate fixtures passed. The synthetic fixture is not V40 performance. The available local environment does not have PyTorch or CUDA, so the actual softmax hooks and strict replay must be verified on the user's GPU server. V30W source could not be located by its likely script filenames; repository branch/title searches found no dedicated mask/padding experiment, but this is not an exhaustive audit of all early branches.
