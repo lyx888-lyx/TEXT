@@ -147,6 +147,16 @@ def extract(b,out,f):
     # 2. Full historical EACA expert, preserve exact historical evaluation route.
     import TEXT_train_v27 as old
     old.configure(f)
+    # V58B deliberately disables cuDNN TF32. The archived EACA protocol may
+    # use a different flag. Restore its recorded value before strict setup;
+    # do NOT skip the historical environment comparison or exact replay.
+    ref_env = b.read(Path(l["prior"])/"jobs"/"s18a"/"environment.json")
+    historical_tf32 = ref_env["tf32_cudnn"]
+    req(type(historical_tf32) is bool, "Invalid historical cuDNN TF32 flag")
+    previous_tf32 = bool(torch.backends.cudnn.allow_tf32)
+    torch.backends.cudnn.allow_tf32 = historical_tf32
+    req(torch.backends.cudnn.allow_tf32 == historical_tf32, "Cannot restore historical cuDNN TF32")
+    print("V58C_RESTORE_HISTORICAL_CUDNN_TF32",f,previous_tf32,"->",historical_tf32,flush=True)
     ma,full,ix,_=old.setup(l,"s18a",b.GPU)
     w=b.HIST/f/"jobs/shared_pbr_s18a";r=b.read(w/"training_report.json");h=old.det.lines(w/"epoch_trace.jsonl")
     model=old.v25.load_weights(l,"s18a",ma,w,r,h,"single").requires_grad_(True)
